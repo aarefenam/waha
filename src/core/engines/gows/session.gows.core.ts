@@ -43,7 +43,10 @@ import {
   extractBody,
   getDestination,
 } from '@waha/core/engines/noweb/session.noweb.core';
-import { extractMediaContent } from '@waha/core/engines/noweb/utils';
+import {
+  extractMediaContent,
+  isGroupStatusMessage,
+} from '@waha/core/engines/noweb/utils';
 import { NotImplementedByEngineError } from '@waha/core/exceptions';
 import {
   IMediaEngineProcessor,
@@ -52,11 +55,15 @@ import {
 import { LottieMediaProcessorWrapper } from '@waha/core/media/LottieMediaProcessorWrapper';
 import { QR } from '@waha/core/QR';
 import { ExtractMessageKeysForRead } from '@waha/core/utils/convertors';
-import { parseMessageIdSerialized } from '@waha/core/utils/ids';
+import {
+  normalizeStatusStanzaId,
+  parseMessageIdSerialized,
+} from '@waha/core/utils/ids';
 import {
   isJidBroadcast,
   isJidGroup,
   isJidNewsletter,
+  isJidStatusBroadcast,
   isPnUser,
   toCusFormat,
   toJID,
@@ -109,6 +116,7 @@ import {
   MessageVideoRequest,
   MessageVoiceRequest,
   SendSeenRequest,
+  SendSeenType,
   WANumberExistResult,
 } from '@waha/structures/chatting.dto';
 import { SendListRequest } from '@waha/structures/chatting.list.dto';
@@ -157,7 +165,6 @@ import { CallData } from '@waha/structures/calls.dto';
 import {
   MeInfo,
   MessageCappingData,
-  ProxyConfig,
   ReachoutTimelockData,
   SessionConfig,
 } from '@waha/structures/sessions.dto';
@@ -354,7 +361,7 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
           level: level ?? messages.LogLevel.INFO,
         }),
         proxy: new messages.SessionProxyConfig({
-          url: this.getProxyUrl(this.proxyConfig),
+          url: this.proxy?.href ?? '',
         }),
         ignore: new messages.SessionIgnoreJidsConfig({
           status: this.jids.ignore.status,
@@ -376,16 +383,6 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
       this.status = WAHASessionStatus.FAILED;
       throw err;
     });
-  }
-
-  protected getProxyUrl(config: ProxyConfig): string {
-    if (!config || !config.server) {
-      return '';
-    }
-    const { server, username, password } = config;
-    const auth = username && password ? `${username}:${password}@` : '';
-    const schema = 'http';
-    return `${schema}://${auth}${server}`;
   }
 
   buildStreams() {
@@ -1347,6 +1344,9 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
       }),
       linkPreview: status.linkPreview ?? true,
       linkPreviewHighQuality: status.linkPreviewHighQuality,
+      canBeReshared: new messages.OptionalBool({
+        value: status.canBeReshared ?? true,
+      }),
     });
     const response = await promisify(this.client.SendMessage)(message);
     const data = response.toObject();
@@ -1543,6 +1543,9 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
       backgroundColor: backgroundColor,
       mentions: mentions,
       participants: participants,
+      canBeReshared: new messages.OptionalBool({
+        value: request.canBeReshared ?? true,
+      }),
     });
 
     if (media.type == messages.MediaType.AUDIO) {
@@ -1706,16 +1709,21 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
     if (keys.length === 0) {
       return;
     }
+    let type = messages.ReceiptType.READ;
+    if (request.type === SendSeenType.PLAYED) {
+      type = messages.ReceiptType.PLAYED;
+    }
     const receipts = esm.b.aggregateMessageKeysNotFromMe(keys);
     for (const receipt of receipts) {
       if (receipt.messageIds.length === 0) {
-        return;
+        continue;
       }
       const req = new messages.MarkReadRequest({
         session: this.session,
         jid: receipt.jid,
         messageIds: receipt.messageIds,
         sender: receipt.participant,
+        type: type,
       });
       const response = await promisify(this.client.MarkRead)(req);
       response.toObject();
@@ -3183,6 +3191,7 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
       vCards: extractVCards(waproto),
       ackName: WAMessageAck[ack] || ACK_UNKNOWN,
       replyTo: replyTo,
+      isGroupStatus: isGroupStatusMessage(message.Message),
       _data: message,
     };
   }
@@ -3325,10 +3334,15 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
     if (!quotedMessage) {
       return null;
     }
+    let id = contextInfo.stanzaID;
+    // a reply to a status quotes it from status@broadcast
+    if (id && isJidStatusBroadcast(contextInfo.remoteJID)) {
+      id = normalizeStatusStanzaId(id);
+    }
     const body = extractBody(quotedMessage);
     const mediaContent = extractMediaContent(quotedMessage);
     return {
-      id: contextInfo.stanzaID,
+      id: id,
       participant: toCusFormat(contextInfo.participant),
       body: body,
       hasMedia: Boolean(mediaContent),
@@ -3441,6 +3455,7 @@ export class WhatsappSessionGoWSCore extends WhatsappSession {
         text: reactionMessage.text,
         messageId: messageId,
       },
+      _data: message,
     };
     return reaction;
   }
